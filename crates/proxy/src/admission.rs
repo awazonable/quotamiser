@@ -69,6 +69,18 @@ pub enum Refused {
     LedgerUnavailable(String),
 }
 
+/// How the client asked for the request to be sent upstream (ADR-0013).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DispatchPreference {
+    /// The output-cap threshold decides (ADR-0010).
+    #[default]
+    Policy,
+    /// Send synchronously whenever the request carries an explicit output
+    /// cap. A disconnect then writes off the whole reservation instead of
+    /// recovering usage, which the client accepted by asking.
+    Synchronous,
+}
+
 pub enum Decision {
     Admitted(DispatchPermit),
     Refused(Refused),
@@ -100,6 +112,18 @@ impl Admitter {
     /// it. Both come from the caller so that one reading governs the whole
     /// admission.
     pub async fn admit(&self, request: &CreateRequest, now_unix: i64, window: Window) -> Decision {
+        self.admit_with(request, now_unix, window, DispatchPreference::Policy)
+            .await
+    }
+
+    /// As [`Self::admit`], honouring the client's dispatch preference.
+    pub async fn admit_with(
+        &self,
+        request: &CreateRequest,
+        now_unix: i64,
+        window: Window,
+        preference: DispatchPreference,
+    ) -> Decision {
         let Some(entry) = self.catalog.get(request.model()) else {
             return Decision::Refused(Refused::UnknownModel(request.model().to_owned()));
         };
@@ -122,8 +146,12 @@ impl Admitter {
             Ok(bound) => bound,
             Err(error) => return Decision::Refused(Refused::Estimate(error)),
         };
+        // An unbounded request stays in background even when the client asks
+        // otherwise: its write-off on a disconnect would be the model's whole
+        // output ceiling.
         let background = request.max_output_tokens().is_none()
-            || output_bound > self.policy.synchronous_max_output_tokens;
+            || (preference != DispatchPreference::Synchronous
+                && output_bound > self.policy.synchronous_max_output_tokens);
         let estimate = if background {
             liability::estimate(
                 &self.policy.estimator,
@@ -447,6 +475,57 @@ mod tests {
         };
         assert!(!long_input.uses_background());
         assert_eq!(counter.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_synchronous_preference_overrides_the_threshold_only_for_a_bounded_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(dir.path(), GRANT);
+        let (_counter, port) = mock_counter(false).await;
+        let admitter = admitter(port, &ledger, false);
+
+        let Decision::Admitted(asked) = admitter
+            .admit_with(
+                &flat(4_096),
+                10,
+                Window::Open,
+                DispatchPreference::Synchronous,
+            )
+            .await
+        else {
+            panic!("expected a bounded synchronous request to be admitted")
+        };
+        assert!(!asked.uses_background());
+
+        let Decision::Admitted(default) = admitter.admit(&flat(4_096), 10, Window::Open).await
+        else {
+            panic!("expected the same request without a preference to be admitted")
+        };
+        assert!(
+            default.uses_background(),
+            "the default threshold is unchanged"
+        );
+
+        let unbounded = parse(json!({
+            "model": "gpt-5.6-terra",
+            "input": "hello",
+            "stream": true
+        }));
+        let Decision::Admitted(unbounded) = admitter
+            .admit_with(
+                &unbounded,
+                10,
+                Window::Open,
+                DispatchPreference::Synchronous,
+            )
+            .await
+        else {
+            panic!("expected an unbounded request to be admitted")
+        };
+        assert!(
+            unbounded.uses_background(),
+            "an unbounded request keeps the recovery path"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

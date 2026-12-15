@@ -23,7 +23,7 @@ use serde_json::json;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::admission::{Decision, Refused};
+use crate::admission::{Decision, DispatchPreference, Refused};
 use crate::dispatch::Head;
 use crate::openrouter::model_for;
 use crate::openrouter_dispatch::Sent;
@@ -35,6 +35,22 @@ pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const PROVIDER_HEADER: &str = "x-quotamiser-provider";
 const MODEL_HEADER: &str = "x-quotamiser-model";
+/// A client that values latency over usage recovery may send
+/// `x-quotamiser-dispatch: synchronous` (ADR-0013).
+pub(crate) const DISPATCH_HEADER: &str = "x-quotamiser-dispatch";
+
+fn dispatch_preference(headers: &HeaderMap) -> Result<DispatchPreference, ()> {
+    let Some(value) = headers.get(DISPATCH_HEADER) else {
+        return Ok(DispatchPreference::Policy);
+    };
+    match value
+        .to_str()
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        Ok(value) if value == "synchronous" => Ok(DispatchPreference::Synchronous),
+        _ => Err(()),
+    }
+}
 
 pub fn router(runtime: Arc<Runtime>) -> Router {
     Router::new()
@@ -64,6 +80,13 @@ async fn create_response(
             "QuotaMiser serves this endpoint over HTTP only.",
         );
     }
+
+    let Ok(preference) = dispatch_preference(&headers) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "x-quotamiser-dispatch accepts only \"synchronous\".",
+        );
+    };
 
     let request = match CreateRequest::parse(&body) {
         Ok(request) => request,
@@ -96,7 +119,11 @@ async fn create_response(
     }
 
     let model = request.model().to_owned();
-    let permit = match runtime.admitter().admit(&request, now, window).await {
+    let permit = match runtime
+        .admitter()
+        .admit_with(&request, now, window, preference)
+        .await
+    {
         Decision::Admitted(permit) => permit,
         Decision::Refused(refused) => {
             // Only a shortage moves on. A request the allowlist or the
@@ -314,4 +341,27 @@ fn error(status: StatusCode, message: &str) -> Response {
 
 fn error_detail(status: StatusCode, detail: &str) -> Response {
     error(status, detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn the_dispatch_header_accepts_only_synchronous() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            dispatch_preference(&headers),
+            Ok(DispatchPreference::Policy)
+        );
+        headers.insert(DISPATCH_HEADER, HeaderValue::from_static("Synchronous"));
+        assert_eq!(
+            dispatch_preference(&headers),
+            Ok(DispatchPreference::Synchronous)
+        );
+        headers.insert(DISPATCH_HEADER, HeaderValue::from_static("background"));
+        assert_eq!(dispatch_preference(&headers), Err(()));
+    }
 }

@@ -428,7 +428,7 @@ Usage API は**ドリフトの検出にのみ**用いる。`台帳.consumed` が
 
 共通に必要な能力は「このリクエストを受けられるかの判定」と「予約 capability を伴う送信」である。**トレイトの形は移植元を見てから決める。** 台帳の抽象化はしない（要件の非目標）。
 
-- **OpenAI**: Responses API。未指定または設定した閾値を超える `max_output_tokens` は `background: true`、`store: true` とし、予約・精算・回収の全機構を付ける。明示された上限が閾値以下なら `background: false`、`store: true` の同期経路とし、切断時は予約全額を `CONSUMED_UNRECOVERABLE` とする（[ADR-0010](../adr/0010-bounded-synchronous-responses.md)）。
+- **OpenAI**: Responses API。未指定または設定した閾値を超える `max_output_tokens` は `background: true`、`store: true` とし、予約・精算・回収の全機構を付ける。明示された上限が閾値以下なら `background: false`、`store: true` の同期経路とし、切断時は予約全額を `CONSUMED_UNRECOVERABLE` とする（[ADR-0010](../adr/0010-bounded-synchronous-responses.md)）。クライアントが `x-quotamiser-dispatch: synchronous` を付け、`max_output_tokens` を明示した場合は、閾値に関係なく同期経路とする（[ADR-0013](../adr/0013-client-requested-synchronous-dispatch.md)）。
 - **OpenRouter**: トークン台帳を持たない。**1 日 50 回・1 分 20 回の回数建て**であり、送信前に 1 回ぶんを確保して原則戻さない（失敗したリクエストも枠を消費するため、ADR-0009）。Responses API で送るが、`store: false` とし `background` と `service_tier` は付けない。`:free` と `openrouter/free` の完全一致 allowlist に加え、**モデルごとの実測 capability で送信前に適合を判定する**（`custom` tool は通らない）。402 は provider を閉じて次へ。
 - **Local (FreeToken Desktop)**: 枠が無い。`GET /health` で `ok` / `loading` / `error` を判定し、`loading` は down として扱わない。**同時実行を自前で数え**、上限超過は送信前に拒否する。retrieve は試みない。
 

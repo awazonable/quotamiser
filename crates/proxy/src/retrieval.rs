@@ -167,6 +167,7 @@ impl RetrievalWorker {
             .ledger
             .with(move |l| l.settle(id, &completed, rev, now_unix))
             .await?;
+        crate::dispatch::report_latch(id, &settlement);
         self.backoff.remove(&id);
         Ok(Outcome::Settled(settlement))
     }

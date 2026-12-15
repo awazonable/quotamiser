@@ -1,6 +1,6 @@
 # ADR-0010: 短い上限付き応答は同期実行にする
 
-- Status: Accepted; a client may request synchronous dispatch per request ([ADR-0013](0013-client-requested-synchronous-dispatch.md))
+- Status: Superseded as the default by [ADR-0014](0014-synchronous-by-default-and-recoverable-latches.md); still available as `default_dispatch = "threshold"`. A client may request synchronous dispatch per request ([ADR-0013](0013-client-requested-synchronous-dispatch.md))
 - Date: 2026-09-14
 
 ## Context

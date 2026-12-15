@@ -36,9 +36,11 @@ pub struct AdmissionPolicy {
     pub accounting_rev: i64,
     /// Safety inputs every admission depends on, such as `data_sharing`.
     pub required_safety_inputs: Vec<String>,
-    /// An explicit output cap at or below this value may use synchronous
-    /// upstream execution. Unbounded and larger requests retain background
-    /// recovery because a disconnect could otherwise write off a large amount.
+    /// How a request without a dispatch header is sent (ADR-0014).
+    pub default_dispatch: DefaultDispatch,
+    /// Under [`DefaultDispatch::Threshold`], an explicit output cap at or
+    /// below this value uses synchronous upstream execution. Unbounded and
+    /// larger requests use background recovery (ADR-0010).
     pub synchronous_max_output_tokens: u64,
     /// Only flat text up to this UTF-8 byte size may use the unverified byte
     /// bound in the synchronous path. Other requests use the exact counter.
@@ -69,16 +71,33 @@ pub enum Refused {
     LedgerUnavailable(String),
 }
 
-/// How the client asked for the request to be sent upstream (ADR-0013).
+/// How a request without a dispatch header is sent upstream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultDispatch {
+    /// Every request is synchronous (ADR-0014). A disconnect writes off the
+    /// reservation: the estimate becomes consumption.
+    #[default]
+    Synchronous,
+    /// The output-cap threshold decides (ADR-0010): an explicit cap at or
+    /// below `synchronous_max_output_tokens` is synchronous, anything else
+    /// uses background recovery.
+    Threshold,
+}
+
+/// How the client asked for the request to be sent upstream (ADR-0013,
+/// ADR-0014).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DispatchPreference {
-    /// The output-cap threshold decides (ADR-0010).
+    /// The configured default decides.
     #[default]
     Policy,
-    /// Send synchronously whenever the request carries an explicit output
-    /// cap. A disconnect then writes off the whole reservation instead of
-    /// recovering usage, which the client accepted by asking.
+    /// Send synchronously. Under the threshold default this applies only to
+    /// a request with an explicit output cap.
     Synchronous,
+    /// Send in background, so a disconnect is cancelled and its usage
+    /// recovered by retrieval instead of written off.
+    Background,
 }
 
 pub enum Decision {
@@ -146,12 +165,19 @@ impl Admitter {
             Ok(bound) => bound,
             Err(error) => return Decision::Refused(Refused::Estimate(error)),
         };
-        // An unbounded request stays in background even when the client asks
-        // otherwise: its write-off on a disconnect would be the model's whole
-        // output ceiling.
-        let background = request.max_output_tokens().is_none()
-            || (preference != DispatchPreference::Synchronous
-                && output_bound > self.policy.synchronous_max_output_tokens);
+        let threshold_background = request.max_output_tokens().is_none()
+            || output_bound > self.policy.synchronous_max_output_tokens;
+        let background = match (preference, self.policy.default_dispatch) {
+            (DispatchPreference::Background, _) => true,
+            (_, DefaultDispatch::Synchronous) => false,
+            // Under the threshold default an unbounded request stays in
+            // background even when asked otherwise: its write-off on a
+            // disconnect would be the model's whole output ceiling.
+            (DispatchPreference::Synchronous, DefaultDispatch::Threshold) => {
+                request.max_output_tokens().is_none()
+            }
+            (DispatchPreference::Policy, DefaultDispatch::Threshold) => threshold_background,
+        };
         let estimate = if background {
             liability::estimate(
                 &self.policy.estimator,
@@ -331,6 +357,20 @@ mod tests {
     }
 
     fn admitter(port: u16, ledger: &LedgerHandle, byte_level_encoding_known: bool) -> Admitter {
+        admitter_with(
+            port,
+            ledger,
+            byte_level_encoding_known,
+            DefaultDispatch::Threshold,
+        )
+    }
+
+    fn admitter_with(
+        port: u16,
+        ledger: &LedgerHandle,
+        byte_level_encoding_known: bool,
+        default_dispatch: DefaultDispatch,
+    ) -> Admitter {
         let upstream = Upstream::new(UpstreamConfig {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             api_key: "test-key".into(),
@@ -357,6 +397,7 @@ mod tests {
                 estimator: EstimatorPolicy::default(),
                 accounting_rev: 1,
                 required_safety_inputs: vec!["data_sharing".into()],
+                default_dispatch,
                 synchronous_max_output_tokens: 512,
                 synchronous_max_input_bytes: 4_096,
                 synchronous_max_input_characters: 1_024,
@@ -526,6 +567,57 @@ mod tests {
             unbounded.uses_background(),
             "an unbounded request keeps the recovery path"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_synchronous_default_sends_everything_synchronously_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(dir.path(), GRANT);
+        let (_counter, port) = mock_counter(false).await;
+        let admitter = admitter_with(port, &ledger, false, DefaultDispatch::Synchronous);
+
+        let Decision::Admitted(large) = admitter.admit(&flat(4_096), 10, Window::Open).await else {
+            panic!("expected a large bounded request to be admitted")
+        };
+        assert!(!large.uses_background());
+
+        let unbounded = parse(json!({
+            "model": "gpt-5.6-terra",
+            "input": "hello",
+            "stream": true
+        }));
+        let Decision::Admitted(unbounded) = admitter.admit(&unbounded, 10, Window::Open).await
+        else {
+            panic!("expected an unbounded request to be admitted")
+        };
+        assert!(!unbounded.uses_background());
+
+        let Decision::Admitted(asked) = admitter
+            .admit_with(&flat(100), 10, Window::Open, DispatchPreference::Background)
+            .await
+        else {
+            panic!("expected a background request to be admitted")
+        };
+        assert!(
+            asked.uses_background(),
+            "the header still selects background"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_background_preference_overrides_the_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger(dir.path(), GRANT);
+        let (_counter, port) = mock_counter(false).await;
+        let admitter = admitter(port, &ledger, false);
+
+        let Decision::Admitted(short) = admitter
+            .admit_with(&flat(16), 10, Window::Open, DispatchPreference::Background)
+            .await
+        else {
+            panic!("expected a short background request to be admitted")
+        };
+        assert!(short.uses_background());
     }
 
     #[tokio::test(flavor = "multi_thread")]

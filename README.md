@@ -60,7 +60,9 @@ cargo build --release -p quotamiser-proxy --bin quotamiser
 - `[ledger] external_record_path` — **台帳とは別ボリューム**に置く。台帳を失ったことを検知する外部記録であり、同じボリュームに置くと両方まとめて失われる。単一ボリュームの試用機では `allow_same_volume_external_record = true` を使うが、これはその検知を捨てる設定である
 - `[[pool]] granted_per_day` — 自分の tier の付与量。既定値は tier 1（Large 250,000 / Small 2,500,000）
 - `[[model]] max_output_tokens` — **小さく書くと保証が壊れる。** 出力上限を指定しないリクエストはこの値を予約する
-- `[safety] synchronous_max_output_tokens` — 明示された出力上限がこの値以下の短い応答は、低遅延の同期経路を使う。切断時は回収せず予約量を全額 write-off する。未指定または超過する上限は background 回収を使う（既定 512）
+- `[safety] default_dispatch` — `synchronous`（既定）はすべてのリクエストを同期で送る。切断時は回収せず予約量を全額 write-off する。`threshold` は下の `synchronous_max_output_tokens` で同期と background を分ける。どちらでも、リクエストヘッダ `x-quotamiser-dispatch: background` を付ければ background 回収、`synchronous` を付ければ同期を選べる（ADR-0013、ADR-0014）
+- `[safety] clear_latches_at_rollover` — 精算が立てたラッチ（usage 不整合・上限超過）を日次ロールオーバで外す（既定 true）。状態は `GET /admin/status` で読み、`POST /admin/latches/clear` に `{"scope": "openai:small"}` か `{"all": true}` を送ると外せる（同じマシンからのみ）
+- `[safety] synchronous_max_output_tokens` — `default_dispatch = "threshold"` のとき、明示された出力上限がこの値以下の短い応答は、低遅延の同期経路を使う。未指定または超過する上限は background 回収を使う（既定 512）
 - `[safety] synchronous_max_input_bytes` — 同期経路で、平坦なテキスト入力を厳密な input token 照会なしで扱う最大 UTF-8 バイト数。長い入力や構造化入力は厳密カウントへ戻る（既定 4096）
 - `[safety] synchronous_max_input_characters` — 同じ軽量窓に入れる最大 Unicode 文字数。言語によるバイト長の差を抑えるため、バイト数制限と両方を満たす必要がある（既定 1024）
 

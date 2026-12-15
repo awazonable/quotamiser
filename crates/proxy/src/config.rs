@@ -14,6 +14,7 @@ use quotamiser_admission::liability::ModelSpec;
 use quotamiser_ledger::{LedgerConfig, RequestWindow};
 use serde::Deserialize;
 
+use crate::admission::DefaultDispatch;
 use crate::upstream::UpstreamConfig;
 
 #[derive(Debug, thiserror::Error)]
@@ -160,9 +161,18 @@ pub struct Safety {
     /// day's grant: 4 means a quarter of it.
     #[serde(default = "four")]
     pub liability_budget_divisor: u64,
-    /// Requests with an explicit output cap at or below this value use a
-    /// synchronous upstream response. If the client disconnects, the
-    /// reserved liability is written off instead of waiting for retrieval.
+    /// How a request without an `x-quotamiser-dispatch` header is sent:
+    /// `synchronous` (every request, ADR-0014) or `threshold` (ADR-0010).
+    #[serde(default)]
+    pub default_dispatch: DefaultDispatch,
+    /// Clears every active latch when the ledger rolls over to a new day
+    /// (ADR-0014). A latch then refuses at most until the next daily reset.
+    #[serde(default = "yes")]
+    pub clear_latches_at_rollover: bool,
+    /// Under `default_dispatch = "threshold"`, requests with an explicit
+    /// output cap at or below this value use a synchronous upstream
+    /// response. If the client disconnects, the reserved liability is
+    /// written off instead of waiting for retrieval.
     #[serde(default = "five_hundred_twelve")]
     pub synchronous_max_output_tokens: u64,
     /// Flat synchronous requests larger than this UTF-8 byte size still use
@@ -180,6 +190,8 @@ impl Default for Safety {
         Self {
             data_sharing_ttl_seconds: nine_hundred_u64(),
             liability_budget_divisor: four(),
+            default_dispatch: DefaultDispatch::default(),
+            clear_latches_at_rollover: yes(),
             synchronous_max_output_tokens: five_hundred_twelve(),
             synchronous_max_input_bytes: four_thousand_ninety_six(),
             synchronous_max_input_characters: one_thousand_twenty_four(),
@@ -326,6 +338,8 @@ pub struct Resolved {
     pub clock_refresh: Duration,
     pub data_sharing_ttl: i64,
     pub safety_budget_divisor: u64,
+    pub default_dispatch: DefaultDispatch,
+    pub clear_latches_at_rollover: bool,
     pub synchronous_max_output_tokens: u64,
     pub synchronous_max_input_bytes: u64,
     pub synchronous_max_input_characters: u64,
@@ -525,6 +539,8 @@ impl Config {
             data_sharing_ttl: i64::try_from(self.safety.data_sharing_ttl_seconds)
                 .unwrap_or(i64::MAX),
             safety_budget_divisor: self.safety.liability_budget_divisor.max(1),
+            default_dispatch: self.safety.default_dispatch,
+            clear_latches_at_rollover: self.safety.clear_latches_at_rollover,
             synchronous_max_output_tokens: self.safety.synchronous_max_output_tokens,
             synchronous_max_input_bytes: self.safety.synchronous_max_input_bytes,
             synchronous_max_input_characters: self.safety.synchronous_max_input_characters,
@@ -623,6 +639,35 @@ max_output_tokens = 128000
         assert_eq!(resolved.synchronous_max_output_tokens, 512);
         assert_eq!(resolved.synchronous_max_input_bytes, 4_096);
         assert_eq!(resolved.synchronous_max_input_characters, 1_024);
+        assert_eq!(resolved.default_dispatch, DefaultDispatch::Synchronous);
+        assert!(resolved.clear_latches_at_rollover);
+    }
+
+    #[test]
+    fn the_threshold_default_and_persistent_latches_can_be_restored() {
+        let resolved = parse(&format!(
+            "{SAMPLE}\n[safety]\ndefault_dispatch = \"threshold\"\nclear_latches_at_rollover = false\n"
+        ))
+        .resolve()
+        .unwrap();
+        assert_eq!(resolved.default_dispatch, DefaultDispatch::Threshold);
+        assert!(!resolved.clear_latches_at_rollover);
+        let refused = toml::from_str::<Config>(&format!(
+            "{SAMPLE}\n[safety]\ndefault_dispatch = \"later\"\n"
+        ));
+        assert!(refused.is_err(), "an unknown dispatch default is refused");
+    }
+
+    #[test]
+    fn the_example_configuration_parses() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../quotamiser.example.toml"
+        ))
+        .unwrap();
+        let config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.safety.default_dispatch, DefaultDispatch::Synchronous);
+        assert!(config.safety.clear_latches_at_rollover);
     }
 
     #[test]

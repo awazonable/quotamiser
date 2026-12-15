@@ -134,10 +134,16 @@ refresh_seconds = 120
 data_sharing_ttl_seconds = 900
 # The liability one verification may cover, as a fraction of the day's grant.
 liability_budget_divisor = 4
-# Explicitly capped short responses use synchronous upstream execution. If the
-# client disconnects before usage arrives, the reserved liability is written
-# off instead of waiting for background retrieval. Omitted caps and larger caps
-# keep the safer background recovery path.
+# "synchronous" sends every request synchronously: if the client disconnects
+# before usage arrives, the reserved liability is written off. "threshold"
+# keeps background recovery for omitted and large output caps. Either way a
+# request header `x-quotamiser-dispatch: background` selects background.
+default_dispatch = "synchronous"
+# Clear the latches a settlement sets (invalid usage, usage overrun) at the
+# daily rollover. Other latches still need an operator.
+clear_latches_at_rollover = true
+# Under default_dispatch = "threshold", explicitly capped short responses at or
+# below this many output tokens use synchronous upstream execution.
 synchronous_max_output_tokens = 512
 # Within the synchronous path, flat text up to this UTF-8 byte size uses the
 # conservative byte bound instead of an input_tokens round trip. Larger or

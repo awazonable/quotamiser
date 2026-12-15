@@ -84,6 +84,7 @@ pub struct Runtime {
     dispatcher: Dispatcher,
     clock_policy: ClockPolicy,
     grants: Vec<(String, u64)>,
+    clear_latches_at_rollover: bool,
     catalog: HashMap<String, CatalogEntry>,
     data_sharing_ttl: i64,
     safety_budget: u64,
@@ -111,7 +112,13 @@ impl Runtime {
         // Trusted time before anything is rolled over or admitted.
         let reading = clock.refresh().await?;
         let epoch = epoch_of(reading.upstream_unix);
-        let outcome = roll_over(&ledger, epoch, resolved.grants.clone()).await?;
+        let outcome = roll_over(
+            &ledger,
+            epoch,
+            resolved.grants.clone(),
+            resolved.clear_latches_at_rollover,
+        )
+        .await?;
         log(&format!("epoch {epoch}: {outcome:?}"));
 
         if verdict != TrustVerdict::Trusted {
@@ -199,6 +206,7 @@ impl Runtime {
                 estimator: EstimatorPolicy::default(),
                 accounting_rev: ACCOUNTING_REV,
                 required_safety_inputs: vec![DATA_SHARING.to_string()],
+                default_dispatch: resolved.default_dispatch,
                 synchronous_max_output_tokens: resolved.synchronous_max_output_tokens,
                 synchronous_max_input_bytes: resolved.synchronous_max_input_bytes,
                 synchronous_max_input_characters: resolved.synchronous_max_input_characters,
@@ -223,6 +231,7 @@ impl Runtime {
             dispatcher,
             clock_policy: resolved.clock_policy,
             grants: resolved.grants,
+            clear_latches_at_rollover: resolved.clear_latches_at_rollover,
             catalog: resolved.catalog,
             data_sharing_ttl: resolved.data_sharing_ttl,
             safety_budget,
@@ -238,6 +247,7 @@ impl Runtime {
         let clock = self.clock.clone();
         let policy = self.clock_policy;
         let grants = self.grants.clone();
+        let clear_latches = self.clear_latches_at_rollover;
         self.tasks.push(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(clock_refresh).await;
@@ -247,7 +257,7 @@ impl Runtime {
                 }
                 match current_window(&ledger, &clock, &policy).await {
                     Ok(Window::RolloverDue { epoch }) => {
-                        match roll_over(&ledger, epoch, grants.clone()).await {
+                        match roll_over(&ledger, epoch, grants.clone(), clear_latches).await {
                             Ok(outcome) => log(&format!("epoch {epoch}: {outcome:?}")),
                             Err(error) => log(&format!("rollover failed: {error}")),
                         }
@@ -334,6 +344,11 @@ impl Runtime {
         &self.ledger
     }
 
+    /// The configured pools, in the order their grants are given.
+    pub fn pool_ids(&self) -> Vec<String> {
+        self.grants.iter().map(|(id, _)| id.clone()).collect()
+    }
+
     /// The second route, when it is configured. Whether it may be used right
     /// now is [`OpenRouterRoute::is_open`].
     pub fn openrouter(&self) -> Option<&OpenRouterRoute> {
@@ -353,7 +368,13 @@ impl Runtime {
     /// Opens `epoch` when the window says it is due, so a request arriving
     /// between two runs of the loop need not wait for the next one.
     pub async fn ensure_epoch(&self, epoch: i64) -> Result<RolloverOutcome, LedgerAccessError> {
-        roll_over(&self.ledger, epoch, self.grants.clone()).await
+        roll_over(
+            &self.ledger,
+            epoch,
+            self.grants.clone(),
+            self.clear_latches_at_rollover,
+        )
+        .await
     }
 
     /// Stops the loops and marks the ledger clean, so the next start is
@@ -376,16 +397,54 @@ impl Runtime {
     }
 }
 
+/// Reasons of the latches a settlement sets on its own: unusable usage and a
+/// usage overrun. Only these clear at a rollover. Any other latch, such as a
+/// future stop on evidence of billing, still needs an operator (ADR-0014).
+const ROLLOVER_CLEARABLE: [&str; 2] = ["invalid usage:", "reported usage exceeded"];
+
 /// Rolls the ledger over to `epoch`. Monotonic: an epoch at or before the
-/// current one changes nothing.
+/// current one changes nothing. When `clear_latches` is set, advancing to a
+/// new day also clears the settlement latches (ADR-0014), and each one
+/// cleared is logged.
 pub async fn roll_over(
     ledger: &LedgerHandle,
     epoch: i64,
     grants: Vec<(String, u64)>,
+    clear_latches: bool,
 ) -> Result<RolloverOutcome, LedgerAccessError> {
-    ledger
-        .with(move |ledger| ledger.rollover(epoch, &grants))
-        .await
+    let (outcome, cleared) = ledger
+        .with(move |ledger| {
+            let outcome = ledger.rollover(epoch, &grants)?;
+            let mut cleared = Vec::new();
+            if clear_latches && matches!(outcome, RolloverOutcome::Advanced { .. }) {
+                for latch in ledger.active_latches()? {
+                    if ROLLOVER_CLEARABLE
+                        .iter()
+                        .any(|prefix| latch.reason.starts_with(prefix))
+                        && ledger.clear_latch(
+                            latch.id,
+                            &format!("rollover:{epoch}"),
+                            start_of(epoch),
+                        )?
+                    {
+                        cleared.push(latch);
+                    }
+                }
+            }
+            Ok((outcome, cleared))
+        })
+        .await?;
+    for latch in cleared {
+        log(&format!(
+            "latch {} cleared at rollover to epoch {epoch}: scope {} ({})",
+            latch.id, latch.scope, latch.reason
+        ));
+    }
+    Ok(outcome)
+}
+
+fn start_of(epoch: i64) -> i64 {
+    epoch.saturating_mul(86_400)
 }
 
 /// Whether the current epoch's pool may be spent.
@@ -622,6 +681,8 @@ mod tests {
             clock_refresh: Duration::from_secs(3_600),
             data_sharing_ttl: 900,
             safety_budget_divisor: 4,
+            default_dispatch: crate::admission::DefaultDispatch::Threshold,
+            clear_latches_at_rollover: true,
             synchronous_max_output_tokens: 512,
             synchronous_max_input_bytes: 4_096,
             synchronous_max_input_characters: 1_024,
@@ -744,6 +805,40 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rollover_clears_latches_only_when_configured() {
+        for (clear, expected_left) in [(true, 1usize), (false, 2usize)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut opened, _) = Ledger::open(&ledger_config(dir.path())).unwrap();
+            opened.rollover(10, &[(POOL.to_string(), 1_000)]).unwrap();
+            opened
+                .set_latch(POOL, "invalid usage: Missing", None, 10 * 86_400)
+                .unwrap();
+            // Not a settlement latch: only an operator clears it.
+            opened
+                .set_latch("global", "billing payer developer", None, 10 * 86_400)
+                .unwrap();
+            let ledger = LedgerHandle::new(opened);
+
+            roll_over(&ledger, 11, vec![(POOL.to_string(), 1_000)], clear)
+                .await
+                .unwrap();
+            let left = ledger.with(|l| l.active_latches()).await.unwrap().len();
+            assert_eq!(left, expected_left, "clear_latches_at_rollover = {clear}");
+
+            // A rollover that does not advance clears nothing.
+            ledger
+                .with(|l| l.set_latch(POOL, "invalid usage: Missing", None, 11 * 86_400))
+                .await
+                .unwrap();
+            roll_over(&ledger, 11, vec![(POOL.to_string(), 1_000)], true)
+                .await
+                .unwrap();
+            let left = ledger.with(|l| l.active_latches()).await.unwrap().len();
+            assert_eq!(left, expected_left + 1);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,6 @@
 # ADR-0013: クライアントが同期実行を指定できるようにする
 
-- Status: Accepted
+- Status: Accepted; under the synchronous default of [ADR-0014](0014-synchronous-by-default-and-recoverable-latches.md) the header also accepts `background`
 - Date: 2026-12-15
 
 ## Context

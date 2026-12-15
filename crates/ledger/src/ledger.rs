@@ -65,6 +65,17 @@ pub struct PoolCounters {
     pub reserved: i64,
 }
 
+/// A latch that has not been cleared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatchRecord {
+    pub id: i64,
+    /// `global`, a pool id, or `model:<snapshot>`.
+    pub scope: String,
+    pub reason: String,
+    pub evidence: Option<String>,
+    pub set_at: i64,
+}
+
 /// A reservation that was sent and is not yet settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenDispatch {
@@ -368,12 +379,49 @@ impl Ledger {
         insert_latch(&self.conn, scope, reason, evidence, now)
     }
 
-    /// Latches never clear on their own, including across a daily reset.
+    /// Latches are cleared only by an explicit call: by an operator, or by the
+    /// proxy at a daily rollover when it is configured to (ADR-0014).
     pub fn clear_latches(&mut self, scope: &str, cleared_by: &str, now: i64) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE latch SET cleared_at = ?1, cleared_by = ?2 WHERE scope = ?3 AND cleared_at IS NULL",
             params![now, cleared_by, scope],
         )?)
+    }
+
+    /// Clears one latch by id. Returns whether it was still active.
+    pub fn clear_latch(&mut self, id: i64, cleared_by: &str, now: i64) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE latch SET cleared_at = ?1, cleared_by = ?2 WHERE id = ?3 AND cleared_at IS NULL",
+            params![now, cleared_by, id],
+        )? == 1)
+    }
+
+    /// Clears every active latch, whatever its scope. Returns how many.
+    pub fn clear_all_latches(&mut self, cleared_by: &str, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE latch SET cleared_at = ?1, cleared_by = ?2 WHERE cleared_at IS NULL",
+            params![now, cleared_by],
+        )?)
+    }
+
+    /// The latches that still refuse admission, oldest first.
+    pub fn active_latches(&self) -> Result<Vec<LatchRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scope, reason, evidence, set_at FROM latch
+             WHERE cleared_at IS NULL ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(LatchRecord {
+                    id: r.get(0)?,
+                    scope: r.get(1)?,
+                    reason: r.get(2)?,
+                    evidence: r.get(3)?,
+                    set_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Every group agrees on its state, and each stored `reserved` equals the

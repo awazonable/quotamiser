@@ -428,7 +428,7 @@ Usage API は**ドリフトの検出にのみ**用いる。`台帳.consumed` が
 
 共通に必要な能力は「このリクエストを受けられるかの判定」と「予約 capability を伴う送信」である。**トレイトの形は移植元を見てから決める。** 台帳の抽象化はしない（要件の非目標）。
 
-- **OpenAI**: Responses API。未指定または設定した閾値を超える `max_output_tokens` は `background: true`、`store: true` とし、予約・精算・回収の全機構を付ける。明示された上限が閾値以下なら `background: false`、`store: true` の同期経路とし、切断時は予約全額を `CONSUMED_UNRECOVERABLE` とする（[ADR-0010](../adr/0010-bounded-synchronous-responses.md)）。クライアントが `x-quotamiser-dispatch: synchronous` を付け、`max_output_tokens` を明示した場合は、閾値に関係なく同期経路とする（[ADR-0013](../adr/0013-client-requested-synchronous-dispatch.md)）。
+- **OpenAI**: Responses API。未指定または設定した閾値を超える `max_output_tokens` は `background: true`、`store: true` とし、予約・精算・回収の全機構を付ける。明示された上限が閾値以下なら `background: false`、`store: true` の同期経路とし、切断時は予約全額を `CONSUMED_UNRECOVERABLE` とする（[ADR-0010](../adr/0010-bounded-synchronous-responses.md)）。クライアントが `x-quotamiser-dispatch: synchronous` を付け、`max_output_tokens` を明示した場合は、閾値に関係なく同期経路とする（[ADR-0013](../adr/0013-client-requested-synchronous-dispatch.md)）。**既定は `default_dispatch = "synchronous"` で、すべて同期経路とし、`x-quotamiser-dispatch: background` を付けたものだけを background にする。上の閾値による選択は `default_dispatch = "threshold"` のときに使う（[ADR-0014](../adr/0014-synchronous-by-default-and-recoverable-latches.md)）。**
 - **OpenRouter**: トークン台帳を持たない。**1 日 50 回・1 分 20 回の回数建て**であり、送信前に 1 回ぶんを確保して原則戻さない（失敗したリクエストも枠を消費するため、ADR-0009）。Responses API で送るが、`store: false` とし `background` と `service_tier` は付けない。`:free` と `openrouter/free` の完全一致 allowlist に加え、**モデルごとの実測 capability で送信前に適合を判定する**（`custom` tool は通らない）。402 は provider を閉じて次へ。
 - **Local (FreeToken Desktop)**: 枠が無い。`GET /health` で `ok` / `loading` / `error` を判定し、`loading` は down として扱わない。**同時実行を自前で数え**、上限超過は送信前に拒否する。retrieve は試みない。
 
@@ -480,7 +480,7 @@ OpenRouter の経路には、これとは別の門が 2 つ前段にある。**�
 - **状態遷移はすべて群単位で適用する。** 本書の表で「当該エポック」としていた遷移も含む。引き継ぎ行の状態が食い違う余地を構造的に消すため。
 - `reservation.id` と `root_id` は整数とした。
 - **スキーマの `response_id` 制約を修正した。** 当初の制約は `DISPATCHED_WITH_ID` から回収不能に至った行（`response_id` を保持している）を拒否していた。
-- ラッチのスコープは `global` / Pool id / `model:<snapshot>`。上限超過はモデルを、検証を通らない usage は Pool をラッチする。
+- ラッチのスコープは `global` / Pool id / `model:<snapshot>`。上限超過はモデルを、検証を通らない usage は Pool をラッチする。この 2 種は日次ロールオーバで外し、立てたときと外したときにログへ 1 行出す。`GET /admin/status` で一覧を読み、`POST /admin/latches/clear`（loopback のみ）で外す（[ADR-0014](../adr/0014-synchronous-by-default-and-recoverable-latches.md)）。
 - `release_unsent` は安全入力の負債予算を払い戻さない。
 - **信頼判定が `Trusted` でも `UncleanShutdown` でもない状態で起動した場合、`RESERVED` を含む非終端の行をすべて `DISPATCHED_ID_UNKNOWN` として扱う。** 外部記録と整合しない台帳では、未送信であることを証明できないため。
 - 外部記録が台帳と同じボリュームにある構成は、`open` で拒否する。

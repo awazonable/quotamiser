@@ -204,6 +204,30 @@ fn untrustworthy_usage_is_written_off_and_latches_the_pool() {
 }
 
 #[test]
+fn active_latches_are_listed_and_clearing_them_reopens_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ledger = bootstrap(dir.path(), 1_000_000);
+    let id = reserved(ledger.reserve(&request(1, 300), 1).unwrap());
+    ledger.begin_dispatch(id).unwrap();
+    ledger.settle(id, &response(1, None), REV, 2).unwrap();
+    ledger.set_latch("global", "manual", None, 3).unwrap();
+
+    let latches = ledger.active_latches().unwrap();
+    assert_eq!(latches.len(), 2);
+    assert_eq!(latches[0].scope, POOLS[1]);
+    assert_eq!(latches[0].reason, "invalid usage: Missing");
+    assert_eq!(latches[1].scope, "global");
+
+    assert_eq!(ledger.clear_all_latches("test", 4).unwrap(), 2);
+    assert!(ledger.active_latches().unwrap().is_empty());
+    assert!(matches!(
+        ledger.reserve(&request(1, 1), 5).unwrap(),
+        Admission::Reserved(_)
+    ));
+    assert_eq!(ledger.clear_all_latches("test", 6).unwrap(), 0);
+}
+
+#[test]
 fn an_overrun_is_recorded_as_reported_and_latches_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let mut ledger = bootstrap(dir.path(), 1_000_000);

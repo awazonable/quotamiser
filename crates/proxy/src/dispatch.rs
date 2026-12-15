@@ -375,7 +375,10 @@ async fn relay(
                                 service_tier: summary.service_tier.unwrap_or_default(),
                             };
                             match ledger.with(move |l| l.settle(reservation, &completed, accounting_rev, unix_now())).await {
-                                Ok(settlement) => settled = Some(settlement),
+                                Ok(settlement) => {
+                                    report_latch(reservation, &settlement);
+                                    settled = Some(settlement);
+                                }
                                 Err(error) => return Disposition::LedgerFailed(error.to_string()),
                             }
                         }
@@ -414,6 +417,29 @@ async fn relay(
         (Some(settlement), _) => Disposition::Settled(settlement),
         (None, Some(response_id)) => Disposition::AwaitingRetrieval { response_id },
         (None, None) => hold_as_unknown(ledger, reservation).await,
+    }
+}
+
+/// One line when a settlement latched something, so an operator can see
+/// why requests started to fall back (ADR-0014).
+pub(crate) fn report_latch(reservation: ReservationId, settlement: &Settlement) {
+    if let Some(line) = latch_line(reservation, settlement) {
+        println!("[quotamiser] {line}");
+    }
+}
+
+fn latch_line(reservation: ReservationId, settlement: &Settlement) -> Option<String> {
+    match settlement {
+        Settlement::WrittenOff(defect) => Some(format!(
+            "latch set on the pool of reservation {reservation:?}: invalid usage ({defect:?}); its requests are refused until the latch is cleared"
+        )),
+        Settlement::Settled {
+            overrun: true,
+            actual,
+        } => Some(format!(
+            "latch set on the model of reservation {reservation:?}: reported usage {actual} exceeded the reserved liability"
+        )),
+        Settlement::Settled { .. } => None,
     }
 }
 
@@ -459,6 +485,42 @@ fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(test)]
+mod latch_line_tests {
+    use quotamiser_ledger::{ReservationId, Settlement, UsageDefect};
+
+    use super::latch_line;
+
+    #[test]
+    fn a_line_is_written_only_when_a_settlement_latched() {
+        let id = ReservationId(7);
+        let written_off = latch_line(id, &Settlement::WrittenOff(UsageDefect::Missing)).unwrap();
+        assert!(written_off.contains("ReservationId(7)"));
+        assert!(written_off.contains("Missing"));
+        assert!(
+            latch_line(
+                id,
+                &Settlement::Settled {
+                    actual: 9,
+                    overrun: true
+                }
+            )
+            .unwrap()
+            .contains("exceeded")
+        );
+        assert_eq!(
+            latch_line(
+                id,
+                &Settlement::Settled {
+                    actual: 9,
+                    overrun: false
+                }
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

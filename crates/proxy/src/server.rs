@@ -7,11 +7,13 @@
 //! immediately rather than treating the endpoint as broken.
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::Extension;
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -35,8 +37,8 @@ pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const PROVIDER_HEADER: &str = "x-quotamiser-provider";
 const MODEL_HEADER: &str = "x-quotamiser-model";
-/// A client that values latency over usage recovery may send
-/// `x-quotamiser-dispatch: synchronous` (ADR-0013).
+/// `x-quotamiser-dispatch: background` asks for usage recovery on a
+/// disconnect; `synchronous` asks for low latency (ADR-0013, ADR-0014).
 pub(crate) const DISPATCH_HEADER: &str = "x-quotamiser-dispatch";
 
 fn dispatch_preference(headers: &HeaderMap) -> Result<DispatchPreference, ()> {
@@ -48,6 +50,7 @@ fn dispatch_preference(headers: &HeaderMap) -> Result<DispatchPreference, ()> {
         .map(|value| value.trim().to_ascii_lowercase())
     {
         Ok(value) if value == "synchronous" => Ok(DispatchPreference::Synchronous),
+        Ok(value) if value == "background" => Ok(DispatchPreference::Background),
         _ => Err(()),
     }
 }
@@ -56,6 +59,8 @@ pub fn router(runtime: Arc<Runtime>) -> Router {
     Router::new()
         .route("/v1/responses", post(create_response))
         .route("/v1/models", get(list_models))
+        .route("/admin/status", get(admin_status))
+        .route("/admin/latches/clear", post(clear_latches))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(runtime)
 }
@@ -67,6 +72,102 @@ async fn list_models(State(runtime): State<Arc<Runtime>>) -> Response {
         .map(|id| json!({"id": id, "object": "model", "owned_by": "openai"}))
         .collect();
     axum::Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// Read-only: today's pool counters and the latches that still refuse
+/// admission (ADR-0014).
+async fn admin_status(State(runtime): State<Arc<Runtime>>) -> Response {
+    let pools = runtime.pool_ids();
+    let read = runtime
+        .ledger()
+        .with(move |ledger| {
+            let epoch = ledger.current_epoch()?;
+            let mut counters = Vec::new();
+            for pool in pools {
+                if let Some(c) = ledger.counters(&pool, epoch)? {
+                    counters.push(json!({
+                        "pool_id": pool,
+                        "granted": c.granted,
+                        "consumed": c.consumed,
+                        "reserved": c.reserved,
+                        "remaining": c.granted - c.consumed - c.reserved,
+                    }));
+                }
+            }
+            let latches: Vec<_> = ledger
+                .active_latches()?
+                .into_iter()
+                .map(|l| {
+                    json!({
+                        "id": l.id, "scope": l.scope, "reason": l.reason,
+                        "evidence": l.evidence, "set_at": l.set_at,
+                    })
+                })
+                .collect();
+            Ok(json!({"epoch": epoch, "pools": counters, "latches": latches}))
+        })
+        .await;
+    match read {
+        Ok(body) => axum::Json(body).into_response(),
+        Err(error) => error_detail(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
+    }
+}
+
+/// Clears latches, either one scope (`{"scope": "openai:small"}`) or all of
+/// them (`{"all": true}`). Only from the machine QuotaMiser runs on: the LAN
+/// token is shared with clients, so holding it is not enough (ADR-0014).
+async fn clear_latches(
+    State(runtime): State<Arc<Runtime>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    body: Bytes,
+) -> Response {
+    if !clear_allowed(peer.map(|Extension(ConnectInfo(addr))| addr)) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Latches can be cleared only from the machine QuotaMiser runs on.",
+        );
+    }
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let target = match (
+        request.get("scope").and_then(serde_json::Value::as_str),
+        request.get("all").and_then(serde_json::Value::as_bool),
+    ) {
+        (Some(scope), None) if !scope.is_empty() => Some(scope.to_owned()),
+        (None, Some(true)) => None,
+        _ => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "Send {\"scope\": \"<scope>\"} or {\"all\": true}.",
+            );
+        }
+    };
+    let now = runtime.trusted_now().unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    });
+    let described = target.clone().unwrap_or_else(|| "all scopes".to_owned());
+    let cleared = runtime
+        .ledger()
+        .with(move |ledger| match &target {
+            Some(scope) => ledger.clear_latches(scope, "admin", now),
+            None => ledger.clear_all_latches("admin", now),
+        })
+        .await;
+    match cleared {
+        Ok(count) => {
+            println!("[quotamiser] {count} latch(es) cleared by admin: {described}");
+            axum::Json(json!({"cleared": count})).into_response()
+        }
+        Err(error) => error_detail(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
+    }
+}
+
+/// A listener without connection info is the loopback-only one: the
+/// configuration refuses a non-loopback bind without LAN access, and the LAN
+/// server always supplies the peer.
+fn clear_allowed(peer: Option<SocketAddr>) -> bool {
+    peer.is_none_or(|addr| addr.ip().to_canonical().is_loopback())
 }
 
 async fn create_response(
@@ -84,7 +185,7 @@ async fn create_response(
     let Ok(preference) = dispatch_preference(&headers) else {
         return error(
             StatusCode::BAD_REQUEST,
-            "x-quotamiser-dispatch accepts only \"synchronous\".",
+            "x-quotamiser-dispatch accepts only \"synchronous\" or \"background\".",
         );
     };
 
@@ -350,7 +451,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dispatch_header_accepts_only_synchronous() {
+    fn latches_are_cleared_only_from_the_same_machine() {
+        assert!(clear_allowed(None));
+        assert!(clear_allowed(Some("127.0.0.1:50000".parse().unwrap())));
+        assert!(clear_allowed(Some("[::1]:50000".parse().unwrap())));
+        assert!(clear_allowed(Some(
+            "[::ffff:127.0.0.1]:50000".parse().unwrap()
+        )));
+        assert!(!clear_allowed(Some("192.168.1.10:50000".parse().unwrap())));
+    }
+
+    #[test]
+    fn the_dispatch_header_accepts_synchronous_and_background() {
         let mut headers = HeaderMap::new();
         assert_eq!(
             dispatch_preference(&headers),
@@ -361,7 +473,12 @@ mod tests {
             dispatch_preference(&headers),
             Ok(DispatchPreference::Synchronous)
         );
-        headers.insert(DISPATCH_HEADER, HeaderValue::from_static("background"));
+        headers.insert(DISPATCH_HEADER, HeaderValue::from_static(" background "));
+        assert_eq!(
+            dispatch_preference(&headers),
+            Ok(DispatchPreference::Background)
+        );
+        headers.insert(DISPATCH_HEADER, HeaderValue::from_static("async"));
         assert_eq!(dispatch_preference(&headers), Err(()));
     }
 }

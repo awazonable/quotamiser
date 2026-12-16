@@ -41,6 +41,27 @@ const MODEL_HEADER: &str = "x-quotamiser-model";
 /// disconnect; `synchronous` asks for low latency (ADR-0013, ADR-0014).
 pub(crate) const DISPATCH_HEADER: &str = "x-quotamiser-dispatch";
 
+/// `x-quotamiser-fallback: none` keeps a request on its own provider: when it
+/// is short of capacity the request is refused instead of moving to the
+/// OpenRouter route. A voice assistant uses it so it never answers in another
+/// model's voice. Without the header the route is used as before.
+pub(crate) const FALLBACK_HEADER: &str = "x-quotamiser-fallback";
+
+/// Whether a capacity shortage may move this request to the OpenRouter route.
+fn fallback_allowed(headers: &HeaderMap) -> Result<bool, ()> {
+    let Some(value) = headers.get(FALLBACK_HEADER) else {
+        return Ok(true);
+    };
+    match value
+        .to_str()
+        .map(|value| value.trim().to_ascii_lowercase())
+    {
+        Ok(value) if value == "none" => Ok(false),
+        Ok(value) if value == "openrouter" => Ok(true),
+        _ => Err(()),
+    }
+}
+
 fn dispatch_preference(headers: &HeaderMap) -> Result<DispatchPreference, ()> {
     let Some(value) = headers.get(DISPATCH_HEADER) else {
         return Ok(DispatchPreference::Policy);
@@ -189,6 +210,13 @@ async fn create_response(
         );
     };
 
+    let Ok(fallback) = fallback_allowed(&headers) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "x-quotamiser-fallback accepts only \"none\" or \"openrouter\".",
+        );
+    };
+
     let request = match CreateRequest::parse(&body) {
         Ok(request) => request,
         Err(rejection) => {
@@ -229,7 +257,8 @@ async fn create_response(
         Decision::Refused(refused) => {
             // Only a shortage moves on. A request the allowlist or the
             // catalogue rejects would be just as wrong at the next provider.
-            if is_capacity_shortage(&refused)
+            if fallback
+                && is_capacity_shortage(&refused)
                 && let Some(response) = try_openrouter(&runtime, &request, now).await
             {
                 return response;
@@ -267,7 +296,7 @@ async fn create_response(
         Head::RateLimited { retry_after } | Head::CoolingDown { retry_after } => {
             // Nothing was sent and no quota was spent, so the second route may
             // still serve this.
-            if let Some(response) = try_openrouter(&runtime, &request, now).await {
+            if fallback && let Some(response) = try_openrouter(&runtime, &request, now).await {
                 return response;
             }
             let seconds = retry_after.as_secs().max(1);
@@ -480,5 +509,17 @@ mod tests {
         );
         headers.insert(DISPATCH_HEADER, HeaderValue::from_static("async"));
         assert_eq!(dispatch_preference(&headers), Err(()));
+    }
+
+    #[test]
+    fn the_fallback_header_can_keep_a_request_off_openrouter() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(fallback_allowed(&headers), Ok(true));
+        headers.insert(FALLBACK_HEADER, HeaderValue::from_static(" None "));
+        assert_eq!(fallback_allowed(&headers), Ok(false));
+        headers.insert(FALLBACK_HEADER, HeaderValue::from_static("openrouter"));
+        assert_eq!(fallback_allowed(&headers), Ok(true));
+        headers.insert(FALLBACK_HEADER, HeaderValue::from_static("off"));
+        assert_eq!(fallback_allowed(&headers), Err(()));
     }
 }

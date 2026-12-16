@@ -61,6 +61,7 @@ cargo build --release -p quotamiser-proxy --bin quotamiser
 - `[[pool]] granted_per_day` — 自分の tier の付与量。既定値は tier 1（Large 250,000 / Small 2,500,000）
 - `[[model]] max_output_tokens` — **小さく書くと保証が壊れる。** 出力上限を指定しないリクエストはこの値を予約する
 - `[safety] default_dispatch` — `synchronous`（既定）はすべてのリクエストを同期で送る。切断時は回収せず予約量を全額 write-off する。`threshold` は下の `synchronous_max_output_tokens` で同期と background を分ける。どちらでも、リクエストヘッダ `x-quotamiser-dispatch: background` を付ければ background 回収、`synchronous` を付ければ同期を選べる（ADR-0013、ADR-0014）
+- リクエストヘッダ `x-quotamiser-fallback: none` を付けたリクエストは、容量不足でも OpenRouter へ回さず、そのまま断る（429 / 503）。ずんだもんの音声のように、別のモデルの口調で答えてほしくないクライアント向け。付けなければ（または `openrouter`）今までどおり回す
 - `[safety] clear_latches_at_rollover` — 精算が立てたラッチ（usage 不整合・上限超過）を日次ロールオーバで外す（既定 true）。状態は `GET /admin/status` で読み、`POST /admin/latches/clear` に `{"scope": "openai:small"}` か `{"all": true}` を送ると外せる（同じマシンからのみ）
 - `[safety] synchronous_max_output_tokens` — `default_dispatch = "threshold"` のとき、明示された出力上限がこの値以下の短い応答は、低遅延の同期経路を使う。未指定または超過する上限は background 回収を使う（既定 512）
 - `[safety] synchronous_max_input_bytes` — 同期経路で、平坦なテキスト入力を厳密な input token 照会なしで扱う最大 UTF-8 バイト数。長い入力や構造化入力は厳密カウントへ戻る（既定 4096）

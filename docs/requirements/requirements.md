@@ -385,6 +385,8 @@ Provider ごとに**対応機能の表**を保持し、ルーティング前に�
 
 ### OpenRouter の Responses 対応とアカウント（2026-09-12）
 
+> 以下は測定当時の記録。named model の無料版は提供を終了したため、現在の設定例は `openrouter/free` のみとする（#4）。
+
 `nex-agi/nex-n2.5-pro:free`（named model）と `openrouter/free`（catch-all）に対して実測。成功した応答はすべて `cost: 0`、`is_byok: false`。
 
 | 項目 | 結果 |

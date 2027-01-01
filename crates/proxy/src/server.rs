@@ -144,7 +144,7 @@ async fn create_response(
             }
             let seconds = retry_after.as_secs().max(1);
             let mut response = unavailable_until(
-                "The provider is not accepting requests right now. Nothing was sent, and no quota was spent.",
+                "OpenAI is not accepting requests right now. No OpenAI quota was spent.",
                 Some(now + seconds as i64),
             );
             if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
@@ -216,6 +216,15 @@ async fn try_openrouter(runtime: &Runtime, request: &CreateRequest, now: i64) ->
             attribute_to(headers, "openrouter", &model.id);
             Some(response)
         }
+        Sent::Refused {
+            status: StatusCode::NOT_FOUND,
+            ..
+        } => {
+            // A retired fallback model is not a client error. Keep the spent
+            // slot and let the caller report the original capacity limit.
+            route.close_on_not_found();
+            None
+        }
         Sent::Refused { status, body } => {
             let mut response = (status, body).into_response();
             attribute_to(response.headers_mut(), "openrouter", &model.id);
@@ -247,7 +256,7 @@ fn refusal_response(refused: Refused, now: i64) -> Response {
             liability,
         }) => unavailable_until(
             &format!(
-                "This request could consume up to {liability} tokens and only {remaining} remain in today's free grant. Nothing was sent."
+                "This request could consume up to {liability} tokens and only {remaining} remain in today's free grant. Nothing was sent to OpenAI."
             ),
             Some(end_of_day),
         ),

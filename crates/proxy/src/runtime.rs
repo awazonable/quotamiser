@@ -68,11 +68,21 @@ pub struct OpenRouterRoute {
     pub dispatcher: OpenRouterDispatcher,
     pub models: Vec<OpenRouterModel>,
     open: Arc<AtomicBool>,
+    // Account verification cannot tell whether the configured model still exists.
+    model_not_found: AtomicBool,
 }
 
 impl OpenRouterRoute {
     pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Relaxed)
+        self.open.load(Ordering::Relaxed) && !self.model_not_found.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn close_on_not_found(&self) {
+        if !self.model_not_found.swap(true, Ordering::Relaxed) {
+            log(
+                "OpenRouter route closed after HTTP 404. Check the configured free models and restart QuotaMiser.",
+            );
+        }
     }
 }
 
@@ -186,6 +196,7 @@ impl Runtime {
                     ),
                     models: route.models.clone(),
                     open,
+                    model_not_found: AtomicBool::new(false),
                 })
             }
             None => None,
@@ -545,10 +556,13 @@ mod tests {
     static REPORTED_TOKENS: Mutex<u64> = Mutex::new(0);
 
     async fn mock_provider() -> String {
-        mock_provider_counted(Arc::new(std::sync::atomic::AtomicUsize::new(0))).await
+        mock_provider_counted(Arc::new(std::sync::atomic::AtomicUsize::new(0)), None).await
     }
 
-    async fn mock_provider_counted(calls: Arc<std::sync::atomic::AtomicUsize>) -> String {
+    async fn mock_provider_counted(
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        reported: Option<u64>,
+    ) -> String {
         let app = Router::new()
             .route(
                 "/v1/models",
@@ -562,10 +576,12 @@ mod tests {
             )
             .route(
                 "/v1/organization/usage/completions",
-                get(|State(()): State<()>| async {
-                    let tokens = *REPORTED_TOKENS
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                get(move |State(()): State<()>| async move {
+                    let tokens = reported.unwrap_or_else(|| {
+                        *REPORTED_TOKENS
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    });
                     axum::Json(json!({
                         "data": [{"start_time": 1, "end_time": 2, "results": [
                             {"model": MODEL, "service_tier": "incentivized-tier",
@@ -575,6 +591,14 @@ mod tests {
                         "next_page": null
                     }))
                 }),
+            )
+            .route(
+                "/v1/key",
+                get(|| async { axum::Json(json!({"data": {"is_free_tier": true}})) }),
+            )
+            .route(
+                "/v1/credits",
+                get(|| async { axum::Json(json!({"data": {"total_credits": 0.0}})) }),
             )
             .with_state(())
             .layer(axum::middleware::from_fn(
@@ -656,6 +680,82 @@ mod tests {
             .consumed
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_openrouter_model_spends_one_slot_then_stays_closed() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::config::{OPENROUTER_POOL, ResolvedOpenRouter};
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let base = mock_provider_counted(calls.clone(), Some(9_999)).await;
+        let mut config = resolved(&base, dir.path());
+        // One token remains in the daily grant, with ample safety budget.
+        config.grants[0].1 = 10_000;
+        config
+            .catalog
+            .get_mut(MODEL)
+            .unwrap()
+            .spec
+            .byte_level_encoding_known = true;
+        config.openrouter = Some(ResolvedOpenRouter {
+            base_url: base,
+            api_key: "test".into(),
+            management_key: None,
+            pool_id: OPENROUTER_POOL.into(),
+            daily_request_limit: 50,
+            window: quotamiser_ledger::RequestWindow {
+                max_in_window: 20,
+                window_seconds: 60,
+            },
+            account_ttl: 900,
+            connect_timeout: Duration::from_secs(2),
+            read_timeout: Duration::from_secs(5),
+            models: vec![OpenRouterModel {
+                id: "retired/model:free".into(),
+                function_tools: true,
+                custom_tools: false,
+                namespace_tools: true,
+                structured_outputs: false,
+            }],
+        });
+        let runtime = Arc::new(Runtime::start(config).await.unwrap());
+        let route = runtime.openrouter().unwrap();
+        assert!(route.is_open());
+        let epoch = epoch_of(runtime.trusted_now().unwrap());
+
+        let before = calls.load(Ordering::SeqCst);
+        // The mock verifies the account but has no POST /responses (404).
+        for _ in 0..2 {
+            let response = crate::server::router(runtime.clone())
+                .oneshot(Request::post("/v1/responses").body(Body::from(
+                    json!({"model": MODEL, "input": "hello", "stream": true, "max_output_tokens": 128}).to_string()
+                )).unwrap())
+                .await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{bytes:?}");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], "usage_limit_reached");
+            assert!(body["error"]["resets_at"].is_number(), "{body}");
+            // A successful account refresh does not repair a retired model.
+            route.open.store(true, Ordering::Relaxed);
+            assert!(!route.is_open());
+        }
+
+        let (used, _) = runtime
+            .ledger()
+            .with(move |ledger| ledger.request_counts(OPENROUTER_POOL, epoch))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(used, 1);
+        assert_eq!(calls.load(Ordering::SeqCst) - before, 1);
+        runtime.shutdown().await;
+    }
+
     #[tokio::test]
     async fn lan_denials_leave_runtime_ledger_and_provider_untouched() {
         use axum::body::Body;
@@ -665,7 +765,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let base = mock_provider_counted(calls.clone()).await;
+        let base = mock_provider_counted(calls.clone(), None).await;
         let runtime = Arc::new(Runtime::start(resolved(&base, dir.path())).await.unwrap());
         let epoch = epoch_of(runtime.trusted_now().unwrap());
         let before = runtime

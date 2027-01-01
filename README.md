@@ -137,7 +137,9 @@ OpenAI の枠が足りないとき、**要求の形を受けられる無料モ�
 - **経路が開く条件。** free tier であること、購入 credits が 0 であること、（management key を設定した場合に）BYOK endpoint が無いこと。TTL で再確認し、確認できなければ閉じる。auto top-up の設定を返す API は見つからなかったので直接は見ない。top-up が起きれば credits が 0 を超え、次の確認で閉じる。
 - **退避しないもの。** 受理範囲による 400 や未設定モデルは、別の Provider でも同じく誤りなので退避しない。`custom` tool を含むリクエストも退避できないため、**Codex の全 tool 構成は OpenRouter では動かない**。
 
-応答の `x-quotamiser-provider` が `openrouter`、`x-quotamiser-model` が実際に使われた `:free` モデル ID になる。
+応答の `x-quotamiser-provider` が `openrouter`、`x-quotamiser-model` が送信時に指定したモデル ID になる。設定例では `openrouter/free` のみを使う。
+
+以前の設定例を使っている場合は、提供が終了した `nex-agi/nex-n2.5-pro:free` の `[[openrouter.model]]` ブロックを削除する。有料版の ID に置き換えないこと。OpenRouter が 404 を返すと、その 1 回は消費したまま警告を出し、以後は再起動までこの経路に送らない。ほかに送信先がなければ、クライアントには元の枠不足を示す 429 が返る。口座の再確認だけでは復旧しないので、設定を確認して QuotaMiser を再起動する。
 
 2026-09-12 に実測で確認した。日次枠を 10 トークンだけにした設定で平文のリクエストを送ると、OpenAI 側が枠不足で断り、`nex-agi/nex-n2.5-pro:free` が応答を返し（`x-quotamiser-provider: openrouter`）、台帳の回数は 1 増えた。`custom` tool を含むリクエストは 429 で断られ、**回数は 1 のまま**だった。
 
